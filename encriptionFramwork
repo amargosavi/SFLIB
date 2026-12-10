@@ -518,3 +518,590 @@ System.debug(ContactSecretController.getSecret(c.Id).decryptedValue);
   consider Shield Platform Encryption.
 - Test CPU time before using it in bulk.
 - ContactSecretController has no test class yet. Add one before production.
+
+
+
+
+
+
+
+
+
+
+
+
+
+APEX ENCRYPTION AND DECRYPTION FRAMEWORK
+A simple guide with all classes and code
+
+This framework encrypts and decrypts a value in Salesforce. You pass the
+value. Object name and field name are optional. The key comes from a custom setting.
+Only users with permission can decrypt.
+
+======================================================================
+1. HOW IT WORKS
+======================================================================
+
+1. You call CryptoService.
+2. It checks your input (this uses the Builder pattern).
+3. It checks that the user has permission.
+4. It reads the key from the custom setting.
+5. It encrypts or decrypts (this uses the Strategy pattern).
+
+SOLID in simple words
+S - Each class does one job.
+O - Add a new algorithm or rule as a new class.
+L - Any strategy can replace another.
+I - Interfaces are small.
+D - CryptoService works through interfaces. The default classes are
+    chosen in its Builder.
+
+======================================================================
+2. SETUP (do this first, in a sandbox)
+======================================================================
+
+Create in Salesforce Setup:
+- Custom Setting (Hierarchy): Encryption_Setting__c
+- Field in it, Text(255):     API_Key__c
+- Custom Permission:          View_Encrypted_Data
+- Permission Set:             Encrypted_Data_Viewer
+  (add the custom permission, then assign it to users who may decrypt)
+
+Create the key once (Anonymous Apex):
+
+insert new Encryption_Setting__c(
+    SetupOwnerId = UserInfo.getOrganizationId(),
+    API_Key__c = EncodingUtil.base64Encode(Crypto.generateAesKey(256)));
+
+======================================================================
+3. CLASSES AND CODE
+======================================================================
+
+Create each class separately in Salesforce, with the same name, in this order.
+CryptoRequest and IAccessValidator come early because other classes use them.
+
+----------------------------------------------------------------------
+3.1  CryptoException
+What it does: The error thrown by this framework.
+----------------------------------------------------------------------
+
+public class CryptoException extends Exception {}
+
+
+----------------------------------------------------------------------
+3.2  ICryptoStrategy
+What it does: The rules every encryption method must follow.
+----------------------------------------------------------------------
+
+/** Strategy: one implementation per algorithm or payload version. */
+public interface ICryptoStrategy {
+    String getVersion();
+    String encrypt(String plainText, Blob masterKey, String context);
+    String decrypt(String payload, Blob masterKey, String context);
+}
+
+
+----------------------------------------------------------------------
+3.3  IKeyProvider
+What it does: The rule for getting the key.
+----------------------------------------------------------------------
+
+public interface IKeyProvider {
+    Blob getKey();
+}
+
+
+----------------------------------------------------------------------
+3.4  CryptoRequest
+What it does: Collects and validates the input, using a builder.
+----------------------------------------------------------------------
+
+public with sharing class CryptoRequest {
+    public enum Operation { ENCRYPT, DECRYPT }
+
+    public final Operation operationType;
+    public final String value;
+    public final Schema.DescribeSObjectResult objectDescribe;
+    public final Schema.DescribeFieldResult fieldDescribe;
+    public final String context;
+
+    private CryptoRequest(Operation operationType, String value,
+            Schema.DescribeSObjectResult objectDescribe,
+            Schema.DescribeFieldResult fieldDescribe) {
+        this.operationType = operationType;
+        this.value = value;
+        this.objectDescribe = objectDescribe;
+        this.fieldDescribe = fieldDescribe;
+        this.context = fieldDescribe == null ? ''
+            : (objectDescribe.getName() + '.' + fieldDescribe.getName()).toLowerCase();
+    }
+
+    public static Builder newBuilder() {
+        return new Builder();
+    }
+
+    public class Builder {
+        private Operation operationType;
+        private String value;
+        private String objectName;
+        private String fieldName;
+
+        public Builder toEncrypt(String plainText) {
+            this.operationType = Operation.ENCRYPT;
+            this.value = plainText;
+            return this;
+        }
+
+        public Builder toDecrypt(String cipherText) {
+            this.operationType = Operation.DECRYPT;
+            this.value = cipherText;
+            return this;
+        }
+
+        public Builder forField(String objectName, String fieldName) {
+            this.objectName = objectName;
+            this.fieldName = fieldName;
+            return this;
+        }
+
+        public CryptoRequest build() {
+            if (operationType == null) {
+                throw new CryptoException('Call toEncrypt or toDecrypt before build.');
+            }
+            // Object and field are optional, but must be given together.
+            if (String.isBlank(objectName) && String.isBlank(fieldName)) {
+                return new CryptoRequest(operationType, value, null, null);
+            }
+            if (String.isBlank(objectName) || String.isBlank(fieldName)) {
+                throw new CryptoException('Pass both object name and field name, or neither.');
+            }
+            Schema.SObjectType objectType = Schema.getGlobalDescribe().get(objectName);
+            if (objectType == null) {
+                throw new CryptoException('Unknown object: ' + objectName);
+            }
+            Schema.DescribeSObjectResult objectResult = objectType.getDescribe();
+            Schema.SObjectField fieldToken = objectResult.fields.getMap().get(fieldName);
+            if (fieldToken == null) {
+                throw new CryptoException('Unknown field: ' + objectName + '.' + fieldName);
+            }
+            return new CryptoRequest(operationType, value, objectResult, fieldToken.getDescribe());
+        }
+    }
+}
+
+
+----------------------------------------------------------------------
+3.5  IAccessValidator
+What it does: The rule for every permission check.
+----------------------------------------------------------------------
+
+public interface IAccessValidator {
+    void validate(CryptoRequest request);
+}
+
+
+----------------------------------------------------------------------
+3.6  CustomSettingKeyProvider
+What it does: Reads the key from the custom setting.
+----------------------------------------------------------------------
+
+public with sharing class CustomSettingKeyProvider implements IKeyProvider {
+    public Blob getKey() {
+        // Org default only: a user or profile override would break decryption.
+        Encryption_Setting__c setting = Encryption_Setting__c.getOrgDefaults();
+        if (setting == null || String.isBlank(setting.API_Key__c)
+                || setting.API_Key__c.length() < 32) {
+            throw new CryptoException('Encryption key is missing or shorter than 32 characters.');
+        }
+        return Blob.valueOf(setting.API_Key__c);
+    }
+}
+
+
+----------------------------------------------------------------------
+3.7  AesHmacCryptoStrategy
+What it does: Does the AES-256 encryption and detects tampering.
+----------------------------------------------------------------------
+
+/** AES-256-CBC with HMAC-SHA256 (encrypt-then-MAC). Payload: v1:cipher:mac */
+public with sharing class AesHmacCryptoStrategy implements ICryptoStrategy {
+    private static final String VERSION = 'v1';
+    private static final String MAC_ALGORITHM = 'hmacSHA256';
+
+    public String getVersion() {
+        return VERSION;
+    }
+
+    public String encrypt(String plainText, Blob masterKey, String context) {
+        Blob cipher = Crypto.encryptWithManagedIV(
+            'AES256', derive('enc', masterKey), Blob.valueOf(plainText));
+        Blob mac = Crypto.generateMac(
+            MAC_ALGORITHM, macInput(cipher, context), derive('mac', masterKey));
+        return VERSION + ':' + EncodingUtil.base64Encode(cipher)
+            + ':' + EncodingUtil.base64Encode(mac);
+    }
+
+    public String decrypt(String payload, Blob masterKey, String context) {
+        List<String> parts = payload.split(':');
+        if (parts.size() != 3 || parts[0] != VERSION) {
+            throw new CryptoException('Invalid encrypted value.');
+        }
+        Blob cipher = EncodingUtil.base64Decode(parts[1]);
+        Boolean isValid = Crypto.verifyHMac(
+            MAC_ALGORITHM, macInput(cipher, context), derive('mac', masterKey),
+            EncodingUtil.base64Decode(parts[2]));
+        if (!isValid) {
+            throw new CryptoException('Value was altered, or belongs to another field or key.');
+        }
+        return Crypto.decryptWithManagedIV(
+            'AES256', derive('enc', masterKey), cipher).toString();
+    }
+
+    // Separate keys for encryption and signing.
+    private Blob derive(String purpose, Blob masterKey) {
+        return Crypto.generateMac(MAC_ALGORITHM, Blob.valueOf(purpose), masterKey);
+    }
+
+    // Binds the cipher text to Object.Field so it cannot be replayed on another field.
+    private Blob macInput(Blob cipher, String context) {
+        return Blob.valueOf(context + '|' + EncodingUtil.convertToHex(cipher));
+    }
+}
+
+
+----------------------------------------------------------------------
+3.8  FieldAccessValidator
+What it does: Checks the user's object and field access.
+----------------------------------------------------------------------
+
+/** Object permission and field-level security for the running user. */
+public with sharing class FieldAccessValidator implements IAccessValidator {
+    public void validate(CryptoRequest request) {
+        if (request.fieldDescribe == null) {
+            return; // no field given, so there is no field access to check
+        }
+        Schema.DescribeSObjectResult obj = request.objectDescribe;
+        Schema.DescribeFieldResult fld = request.fieldDescribe;
+        Boolean allowed;
+        if (request.operationType == CryptoRequest.Operation.DECRYPT) {
+            allowed = obj.isAccessible() && fld.isAccessible();
+        } else {
+            allowed = (obj.isCreateable() && fld.isCreateable())
+                || (obj.isUpdateable() && fld.isUpdateable());
+        }
+        if (!allowed) {
+            throw new CryptoException('No access to ' + request.context);
+        }
+    }
+}
+
+
+----------------------------------------------------------------------
+3.9  ViewEncryptedDataValidator
+What it does: Checks the custom permission before decrypting.
+----------------------------------------------------------------------
+
+/** Decryption also requires the View_Encrypted_Data custom permission. */
+public with sharing class ViewEncryptedDataValidator implements IAccessValidator {
+    public void validate(CryptoRequest request) {
+        if (request.operationType == CryptoRequest.Operation.DECRYPT
+                && !FeatureManagement.checkPermission('View_Encrypted_Data')) {
+            throw new CryptoException('You do not have permission to view encrypted data.');
+        }
+    }
+}
+
+
+----------------------------------------------------------------------
+3.10  DecryptionResult
+What it does: The object returned after decryption.
+----------------------------------------------------------------------
+
+public with sharing class DecryptionResult {
+    @AuraEnabled public final String decryptedValue;
+    @AuraEnabled public final String encryptedValue;
+    @AuraEnabled public final String objectName;
+    @AuraEnabled public final String fieldName;
+    @AuraEnabled public final Id userId;
+    @AuraEnabled public final String userName;
+
+    public DecryptionResult(String decryptedValue, CryptoRequest request) {
+        this.decryptedValue = decryptedValue;
+        this.encryptedValue = String.isBlank(request.value) ? '' : request.value;
+        this.objectName = request.objectDescribe == null
+            ? '' : request.objectDescribe.getName();
+        this.fieldName = request.fieldDescribe == null
+            ? '' : request.fieldDescribe.getName();
+        this.userId = UserInfo.getUserId();
+        this.userName = UserInfo.getName();
+    }
+}
+
+
+----------------------------------------------------------------------
+3.11  CryptoService
+What it does: The main class. This is the one you call.
+----------------------------------------------------------------------
+
+public with sharing class CryptoService {
+    private final IKeyProvider keyProvider;
+    private final List<IAccessValidator> validators;
+    private final Map<String, ICryptoStrategy> strategies;
+    private final ICryptoStrategy defaultStrategy;
+
+    private CryptoService(Builder config) {
+        this.keyProvider = config.keyProvider;
+        this.validators = config.validators;
+        this.strategies = config.strategies;
+        this.defaultStrategy = config.defaultStrategy;
+    }
+
+    public static Builder newBuilder() {
+        return new Builder();
+    }
+
+    public static CryptoService newInstance() {
+        return new Builder().build();
+    }
+
+    public String encrypt(String value) {
+        return encrypt(value, null, null);
+    }
+
+    public DecryptionResult decrypt(String value) {
+        return decrypt(value, null, null);
+    }
+
+    public String encrypt(String value, String objectName, String fieldName) {
+        return execute(CryptoRequest.newBuilder()
+            .toEncrypt(value).forField(objectName, fieldName).build());
+    }
+
+    public DecryptionResult decrypt(String value, String objectName, String fieldName) {
+        CryptoRequest request = CryptoRequest.newBuilder()
+            .toDecrypt(value).forField(objectName, fieldName).build();
+        String plainText = execute(request); // permission checks run here
+        return new DecryptionResult(plainText, request);
+    }
+
+    public String execute(CryptoRequest request) {
+        if (String.isBlank(request.value)) {
+            return ''; // nothing to encrypt or decrypt
+        }
+        for (IAccessValidator validator : validators) {
+            validator.validate(request);
+        }
+        if (request.operationType == CryptoRequest.Operation.ENCRYPT) {
+            return defaultStrategy.encrypt(request.value, keyProvider.getKey(), request.context);
+        }
+        // The payload prefix selects the strategy, so old data stays readable.
+        ICryptoStrategy strategy = strategies.get(request.value.substringBefore(':'));
+        if (strategy == null) {
+            throw new CryptoException('Unsupported encrypted value.');
+        }
+        return strategy.decrypt(request.value, keyProvider.getKey(), request.context);
+    }
+
+    public class Builder {
+        private IKeyProvider keyProvider = new CustomSettingKeyProvider();
+        private List<IAccessValidator> validators = new List<IAccessValidator>{
+            new FieldAccessValidator(), new ViewEncryptedDataValidator()
+        };
+        private Map<String, ICryptoStrategy> strategies = new Map<String, ICryptoStrategy>();
+        private ICryptoStrategy defaultStrategy;
+
+        public Builder() {
+            useStrategy(new AesHmacCryptoStrategy());
+        }
+
+        // Registers a strategy and makes it the one used for new encryption.
+        public Builder useStrategy(ICryptoStrategy strategy) {
+            strategies.put(strategy.getVersion(), strategy);
+            defaultStrategy = strategy;
+            return this;
+        }
+
+        // Callers can add checks but cannot remove the built-in ones.
+        public Builder addValidator(IAccessValidator validator) {
+            validators.add(validator);
+            return this;
+        }
+
+        @TestVisible
+        private Builder replaceValidators(List<IAccessValidator> testValidators) {
+            validators = testValidators;
+            return this;
+        }
+
+        public CryptoService build() {
+            return new CryptoService(this);
+        }
+    }
+}
+
+
+----------------------------------------------------------------------
+3.12  ContactSecretController
+What it does: Example showing real use on Contact Description.
+----------------------------------------------------------------------
+
+public with sharing class ContactSecretController {
+    private static final String OBJECT_NAME = 'Contact';
+    private static final String FIELD_NAME = 'Description';
+
+    @AuraEnabled
+    public static void saveSecret(Id contactId, String plainText) {
+        try {
+            String cipher = CryptoService.newInstance()
+                .encrypt(plainText, OBJECT_NAME, FIELD_NAME);
+            update as user new Contact(Id = contactId, Description = cipher);
+        } catch (CryptoException e) {
+            throw new AuraHandledException(e.getMessage());
+        }
+    }
+
+    @AuraEnabled
+    public static DecryptionResult getSecret(Id contactId) {
+        // USER_MODE enforces record sharing and field access
+        List<Contact> contacts = [
+            SELECT Description FROM Contact WHERE Id = :contactId WITH USER_MODE
+        ];
+        if (contacts.isEmpty() || String.isBlank(contacts[0].Description)) {
+            return null;
+        }
+        try {
+            return CryptoService.newInstance()
+                .decrypt(contacts[0].Description, OBJECT_NAME, FIELD_NAME);
+        } catch (CryptoException e) {
+            throw new AuraHandledException(e.getMessage());
+        }
+    }
+}
+
+
+----------------------------------------------------------------------
+3.13  CryptoServiceTest
+What it does: Test class.
+----------------------------------------------------------------------
+
+@IsTest
+private class CryptoServiceTest {
+    @TestSetup
+    static void setup() {
+        insert new Encryption_Setting__c(
+            SetupOwnerId = UserInfo.getOrganizationId(),
+            API_Key__c = 'unit-test-key-0123456789-abcdefghij');
+    }
+
+    private static CryptoService unrestricted() {
+        return CryptoService.newBuilder()
+            .replaceValidators(new List<IAccessValidator>()).build();
+    }
+
+    @IsTest
+    static void roundTrip() {
+        CryptoService service = unrestricted();
+        String cipher = service.encrypt('secret', 'Account', 'Description');
+        Assert.areNotEqual('secret', cipher);
+        Assert.areEqual('secret', service.decrypt(cipher, 'account', 'description').decryptedValue);
+    }
+
+    @IsTest
+    static void rejectsOtherField() {
+        CryptoService service = unrestricted();
+        String cipher = service.encrypt('secret', 'Account', 'Description');
+        try {
+            service.decrypt(cipher, 'Account', 'Name');
+            Assert.fail('Expected CryptoException');
+        } catch (CryptoException e) {
+            Assert.isTrue(e.getMessage().contains('altered'));
+        }
+    }
+
+    @IsTest
+    static void blocksDecryptWithoutPermission() {
+        String cipher = unrestricted().encrypt('secret', 'Account', 'Description');
+        if (FeatureManagement.checkPermission('View_Encrypted_Data')) {
+            return;
+        }
+        try {
+            CryptoService.newInstance().decrypt(cipher, 'Account', 'Description');
+            Assert.fail('Expected CryptoException');
+        } catch (CryptoException e) {
+            Assert.isTrue(e.getMessage().contains('permission'));
+        }
+    }
+
+    @IsTest
+    static void worksWithoutObjectAndField() {
+        CryptoService service = unrestricted();
+        DecryptionResult result = service.decrypt(service.encrypt('secret'));
+        Assert.areEqual('secret', result.decryptedValue);
+        Assert.areEqual('', result.objectName);
+        Assert.areEqual('', result.fieldName);
+    }
+
+    @IsTest
+    static void blankValueReturnsEmptyString() {
+        CryptoService service = CryptoService.newInstance();
+        Assert.areEqual('', service.encrypt(null));
+        Assert.areEqual('', service.decrypt('').decryptedValue);
+    }
+
+    @IsTest
+    static void rejectsUnknownObject() {
+        try {
+            unrestricted().encrypt('x', 'Nope__c', 'Name');
+            Assert.fail('Expected CryptoException');
+        } catch (CryptoException e) {
+            Assert.isTrue(e.getMessage().contains('Unknown object'));
+        }
+    }
+}
+
+
+======================================================================
+4. HOW TO USE IT
+======================================================================
+
+Basic use:
+
+CryptoService service = CryptoService.newInstance();
+String cipher = service.encrypt('ABC123', 'Contact', 'Description');
+DecryptionResult result = service.decrypt(cipher, 'Contact', 'Description');
+System.debug(result.decryptedValue);   // ABC123
+System.debug(result.userName);         // logged-in user
+
+Without object and field names:
+
+String secret = service.encrypt('ABC123');
+System.debug(service.decrypt(secret).decryptedValue);   // ABC123
+
+Blank input returns an empty string:
+
+System.debug(service.encrypt(''));     // empty
+
+On a real record (this overwrites Description, so use a test Contact):
+
+Contact c = [SELECT Id FROM Contact LIMIT 1];
+ContactSecretController.saveSecret(c.Id, 'PAN-TEST-12345');
+System.debug(ContactSecretController.getSecret(c.Id).decryptedValue);
+
+======================================================================
+5. THINGS TO REMEMBER
+======================================================================
+
+- Decrypt the same way you encrypted: with the same names, or with none.
+- Without names, no object or field access is checked. Decrypt still needs
+  the custom permission, but any user can encrypt.
+- Pass both names or neither. Only one gives an error.
+- Changing the key makes old data unreadable.
+- A Text(255) field holds about 127 bytes of plain text.
+- CryptoService does not check record sharing. Query records WITH USER_MODE.
+- Admins and other Apex code can read the key. For strict compliance,
+  consider Shield Platform Encryption.
+- Test CPU time before using it in bulk.
+- ContactSecretController has no test class yet. Add one before production.
+
+
+
