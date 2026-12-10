@@ -1,0 +1,283 @@
+Here are all the classes. In Salesforce, create each block as its own Apex class with the same name.
+
+1. CryptoException
+
+public class CryptoException extends Exception {}
+
+2. ICryptoStrategy
+
+public interface ICryptoStrategy {
+    String getVersion();
+    String encrypt(String plainText, Blob masterKey, String context);
+    String decrypt(String payload, Blob masterKey, String context);
+}
+
+3. IKeyProvider
+
+public interface IKeyProvider {
+    Blob getKey();
+}
+
+4. IAccessValidator
+
+public interface IAccessValidator {
+    void validate(CryptoRequest request);
+}
+
+5. CustomSettingKeyProvider
+
+public with sharing class CustomSettingKeyProvider implements IKeyProvider {
+    public Blob getKey() {
+        // Org default only: a user or profile override would break decryption.
+        Encryption_Setting__c setting = Encryption_Setting__c.getOrgDefaults();
+        if (setting == null || String.isBlank(setting.API_Key__c)
+                || setting.API_Key__c.length() < 32) {
+            throw new CryptoException('Encryption key is missing or shorter than 32 characters.');
+        }
+        return Blob.valueOf(setting.API_Key__c);
+    }
+}
+
+6. AesHmacCryptoStrategy
+
+// AES-256 with HMAC-SHA256. Output format: v1:cipher:mac
+public with sharing class AesHmacCryptoStrategy implements ICryptoStrategy {
+    private static final String VERSION = 'v1';
+    private static final String MAC_ALGORITHM = 'hmacSHA256';
+
+    public String getVersion() {
+        return VERSION;
+    }
+
+    public String encrypt(String plainText, Blob masterKey, String context) {
+        Blob cipher = Crypto.encryptWithManagedIV(
+            'AES256', derive('enc', masterKey), Blob.valueOf(plainText));
+        Blob mac = Crypto.generateMac(
+            MAC_ALGORITHM, macInput(cipher, context), derive('mac', masterKey));
+        return VERSION + ':' + EncodingUtil.base64Encode(cipher)
+            + ':' + EncodingUtil.base64Encode(mac);
+    }
+
+    public String decrypt(String payload, Blob masterKey, String context) {
+        List<String> parts = payload.split(':');
+        if (parts.size() != 3 || parts[0] != VERSION) {
+            throw new CryptoException('Invalid encrypted value.');
+        }
+        Blob cipher = EncodingUtil.base64Decode(parts[1]);
+        Boolean isValid = Crypto.verifyHMac(
+            MAC_ALGORITHM, macInput(cipher, context), derive('mac', masterKey),
+            EncodingUtil.base64Decode(parts[2]));
+        if (!isValid) {
+            throw new CryptoException('Value was altered, or belongs to another field or key.');
+        }
+        return Crypto.decryptWithManagedIV(
+            'AES256', derive('enc', masterKey), cipher).toString();
+    }
+
+    // Separate keys for encryption and signing.
+    private Blob derive(String purpose, Blob masterKey) {
+        return Crypto.generateMac(MAC_ALGORITHM, Blob.valueOf(purpose), masterKey);
+    }
+
+    // Ties the encrypted value to its Object.Field.
+    private Blob macInput(Blob cipher, String context) {
+        return Blob.valueOf(context + '|' + EncodingUtil.convertToHex(cipher));
+    }
+}
+
+7. CryptoRequest (Builder)
+
+public with sharing class CryptoRequest {
+    public enum Operation { ENCRYPT, DECRYPT }
+
+    public final Operation operationType;
+    public final String value;
+    public final Schema.DescribeSObjectResult objectDescribe;
+    public final Schema.DescribeFieldResult fieldDescribe;
+    public final String context;
+
+    private CryptoRequest(Operation operationType, String value,
+            Schema.DescribeSObjectResult objectDescribe,
+            Schema.DescribeFieldResult fieldDescribe) {
+        this.operationType = operationType;
+        this.value = value;
+        this.objectDescribe = objectDescribe;
+        this.fieldDescribe = fieldDescribe;
+        this.context = (objectDescribe.getName() + '.' + fieldDescribe.getName()).toLowerCase();
+    }
+
+    public static Builder newBuilder() {
+        return new Builder();
+    }
+
+    public class Builder {
+        private Operation operationType;
+        private String value;
+        private String objectName;
+        private String fieldName;
+
+        public Builder toEncrypt(String plainText) {
+            this.operationType = Operation.ENCRYPT;
+            this.value = plainText;
+            return this;
+        }
+
+        public Builder toDecrypt(String cipherText) {
+            this.operationType = Operation.DECRYPT;
+            this.value = cipherText;
+            return this;
+        }
+
+        public Builder forField(String objectName, String fieldName) {
+            this.objectName = objectName;
+            this.fieldName = fieldName;
+            return this;
+        }
+
+        public CryptoRequest build() {
+            if (operationType == null || String.isBlank(value)
+                    || String.isBlank(objectName) || String.isBlank(fieldName)) {
+                throw new CryptoException('Operation, value, object name and field name are required.');
+            }
+            Schema.SObjectType objectType = Schema.getGlobalDescribe().get(objectName);
+            if (objectType == null) {
+                throw new CryptoException('Unknown object: ' + objectName);
+            }
+            Schema.DescribeSObjectResult objectResult = objectType.getDescribe();
+            Schema.SObjectField fieldToken = objectResult.fields.getMap().get(fieldName);
+            if (fieldToken == null) {
+                throw new CryptoException('Unknown field: ' + objectName + '.' + fieldName);
+            }
+            return new CryptoRequest(operationType, value, objectResult, fieldToken.getDescribe());
+        }
+    }
+}
+
+8. FieldAccessValidator
+
+public with sharing class FieldAccessValidator implements IAccessValidator {
+    public void validate(CryptoRequest request) {
+        Schema.DescribeSObjectResult obj = request.objectDescribe;
+        Schema.DescribeFieldResult fld = request.fieldDescribe;
+        Boolean allowed;
+        if (request.operationType == CryptoRequest.Operation.DECRYPT) {
+            allowed = obj.isAccessible() && fld.isAccessible();
+        } else {
+            allowed = (obj.isCreateable() && fld.isCreateable())
+                || (obj.isUpdateable() && fld.isUpdateable());
+        }
+        if (!allowed) {
+            throw new CryptoException('No access to ' + request.context);
+        }
+    }
+}
+
+9. ViewEncryptedDataValidator
+
+public with sharing class ViewEncryptedDataValidator implements IAccessValidator {
+    public void validate(CryptoRequest request) {
+        if (request.operationType == CryptoRequest.Operation.DECRYPT
+                && !FeatureManagement.checkPermission('View_Encrypted_Data')) {
+            throw new CryptoException('You do not have permission to view encrypted data.');
+        }
+    }
+}
+
+10. CryptoService (main class)
+
+public with sharing class CryptoService {
+    private final IKeyProvider keyProvider;
+    private final List<IAccessValidator> validators;
+    private final Map<String, ICryptoStrategy> strategies;
+    private final ICryptoStrategy defaultStrategy;
+
+    private CryptoService(Builder config) {
+        this.keyProvider = config.keyProvider;
+        this.validators = config.validators;
+        this.strategies = config.strategies;
+        this.defaultStrategy = config.defaultStrategy;
+    }
+
+    public static Builder newBuilder() {
+        return new Builder();
+    }
+
+    public static CryptoService newInstance() {
+        return new Builder().build();
+    }
+
+    public String encrypt(String value, String objectName, String fieldName) {
+        return execute(CryptoRequest.newBuilder()
+            .toEncrypt(value).forField(objectName, fieldName).build());
+    }
+
+    public String decrypt(String value, String objectName, String fieldName) {
+        return execute(CryptoRequest.newBuilder()
+            .toDecrypt(value).forField(objectName, fieldName).build());
+    }
+
+    public String execute(CryptoRequest request) {
+        for (IAccessValidator validator : validators) {
+            validator.validate(request);
+        }
+        if (request.operationType == CryptoRequest.Operation.ENCRYPT) {
+            return defaultStrategy.encrypt(request.value, keyProvider.getKey(), request.context);
+        }
+        // The version prefix selects the strategy, so old data stays readable.
+        ICryptoStrategy strategy = strategies.get(request.value.substringBefore(':'));
+        if (strategy == null) {
+            throw new CryptoException('Unsupported encrypted value.');
+        }
+        return strategy.decrypt(request.value, keyProvider.getKey(), request.context);
+    }
+
+    public class Builder {
+        private IKeyProvider keyProvider = new CustomSettingKeyProvider();
+        private List<IAccessValidator> validators = new List<IAccessValidator>{
+            new FieldAccessValidator(), new ViewEncryptedDataValidator()
+        };
+        private Map<String, ICryptoStrategy> strategies = new Map<String, ICryptoStrategy>();
+        private ICryptoStrategy defaultStrategy;
+
+        public Builder() {
+            useStrategy(new AesHmacCryptoStrategy());
+        }
+
+        public Builder useStrategy(ICryptoStrategy strategy) {
+            strategies.put(strategy.getVersion(), strategy);
+            defaultStrategy = strategy;
+            return this;
+        }
+
+        // Callers can add checks but cannot remove the built-in ones.
+        public Builder addValidator(IAccessValidator validator) {
+            validators.add(validator);
+            return this;
+        }
+
+        @TestVisible
+        private Builder replaceValidators(List<IAccessValidator> testValidators) {
+            validators = testValidators;
+            return this;
+        }
+
+        public CryptoService build() {
+            return new CryptoService(this);
+        }
+    }
+}
+
+Before you save the classes
+
+Create these in Setup first, or the code won't compile or run:
+
+• Custom setting: Encryption_Setting__c (Hierarchy type) with a Text(255) field API_Key__c
+• Custom permission: View_Encrypted_Data, assigned through a permission set to users who may decrypt
+
+Then run this once in Anonymous Apex to create the key:
+
+insert new Encryption_Setting__c(
+    SetupOwnerId = UserInfo.getOrganizationId(),
+    API_Key__c = EncodingUtil.base64Encode(Crypto.generateAesKey(256)));
+
+The test class, CryptoServiceTest, is in the .md file.
