@@ -1,3 +1,73 @@
+
+Here's a working class that uses the service to save and read an encrypted value on a Contact. It uses `Description` as the example field and needs the `DecryptionResult` change from my last message.
+
+### ContactSecretController
+```apex
+public with sharing class ContactSecretController {
+    private static final String OBJECT_NAME = 'Contact';
+    private static final String FIELD_NAME = 'Description';
+
+    // Encrypt the value, then save it
+    @AuraEnabled
+    public static void saveSecret(Id contactId, String plainText) {
+        try {
+            String cipher = CryptoService.newInstance()
+                .encrypt(plainText, OBJECT_NAME, FIELD_NAME);
+
+            update as user new Contact(Id = contactId, Description = cipher);
+        } catch (CryptoException e) {
+            throw new AuraHandledException(e.getMessage());
+        }
+    }
+
+    // Read the record, then decrypt
+    @AuraEnabled
+    public static DecryptionResult getSecret(Id contactId) {
+        // USER_MODE enforces record sharing and field access
+        List<Contact> contacts = [
+            SELECT Description
+            FROM Contact
+            WHERE Id = :contactId
+            WITH USER_MODE
+        ];
+
+        if (contacts.isEmpty() || String.isBlank(contacts[0].Description)) {
+            return null;
+        }
+
+        try {
+            return CryptoService.newInstance()
+                .decrypt(contacts[0].Description, OBJECT_NAME, FIELD_NAME);
+        } catch (CryptoException e) {
+            throw new AuraHandledException(e.getMessage());
+        }
+    }
+}
+```
+
+### Try it in Anonymous Apex
+This overwrites the Contact's `Description`, so use a test record in a sandbox.
+
+```apex
+Contact c = [SELECT Id FROM Contact LIMIT 1];
+
+ContactSecretController.saveSecret(c.Id, 'PAN-TEST-12345');
+System.debug([SELECT Description FROM Contact WHERE Id = :c.Id].Description); // v1:...
+
+DecryptionResult result = ContactSecretController.getSecret(c.Id);
+System.debug(result.decryptedValue); // PAN-TEST-12345
+System.debug(result.userName);
+```
+
+### Points to remember
+- **Permission:** assign yourself the permission set with `View_Encrypted_Data`, or `getSecret` will throw an error.
+- **Same names:** decrypt with the same object and field names used to encrypt.
+- **Other fields:** change `OBJECT_NAME`, `FIELD_NAME`, the query and the update together.
+- **LWC:** both methods are `@AuraEnabled`, so a component can call them directly.
+
+
+
+
 Here are all the classes. In Salesforce, create each block as its own Apex class with the same name.
 
 1. CryptoException
